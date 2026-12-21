@@ -14,6 +14,7 @@
 //! 结果集列类型与 Java 一致统一为 NVARCHAR(4000)（值文本化）；
 //! TLS/加密不支持（PreLogin 明确声明 ENCRYPT_NOT_SUP）。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,9 +23,10 @@ use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use crate::engine::{
-    execute_sql, execute_sql_streaming, EngineError, EngineOutcome, EngineSession,
+    execute_sql, execute_sql_streaming, EngineColumn, EngineError, EngineOutcome, EngineSession,
     EngineStreamOutcome,
 };
+use crate::infoschema::{gen_columns, gen_tables};
 use crate::session::SessionContext;
 use crate::state::ServerState;
 
@@ -263,6 +265,20 @@ fn token_row(values: &[Option<String>], out: &mut Vec<u8>) {
     }
 }
 
+/// RETURNVALUE：返回一个 int 输出参数（用于 sp_prepare/sp_prepexec 的 @handle）。
+fn token_returnvalue(param_ordinal: u16, name: &str, status: u8, value: i32, out: &mut Vec<u8>) {
+    out.push(0xAC); // RETURNVALUE
+    out.extend_from_slice(&param_ordinal.to_le_bytes());
+    let n = encode_utf16le(name);
+    out.push(name.chars().count().min(255) as u8);
+    out.extend_from_slice(&n);
+    out.push(status); // 0x01 = OUTPUT，0x02 = return status
+    out.extend_from_slice(&0u32.to_le_bytes()); // UserType
+    out.extend_from_slice(&0u16.to_le_bytes()); // Flags（nullable）
+    out.push(0x38); // INT4
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
 // ---------------------------------------------------------------------------
 // Login7 解析
 // ---------------------------------------------------------------------------
@@ -345,7 +361,27 @@ pub enum RpcRequest {
         sql: String,
         values: Vec<RpcParamValue>,
     },
-    /// 其他（sp_prepexec/sp_cursor* 等）：返回不支持错误
+    /// sp_prepare：返回服务端预处理句柄（无结果集）
+    Prepare { sql: String },
+    /// sp_prepexec / sp_prepexecrpc：预处理 + 立即执行，返回句柄 + 结果集
+    PrepExec {
+        sql: String,
+        values: Vec<RpcParamValue>,
+        handle: i32,
+    },
+    /// sp_execute：按句柄执行
+    Execute {
+        handle: i32,
+        values: Vec<RpcParamValue>,
+    },
+    /// sp_unprepare：释放句柄
+    Unprepare { handle: i32 },
+    /// 目录存储过程（sp_tables/sp_columns/...）：过程名 + 原始参数
+    Catalog {
+        proc: String,
+        params: Vec<(String, RpcParamValue)>,
+    },
+    /// 其他（sp_cursor* 等）：返回不支持错误
     Unsupported(String),
 }
 
@@ -404,19 +440,14 @@ pub fn parse_rpc(payload: &[u8]) -> Result<RpcRequest, EngineError> {
     };
     // OptionFlags
     pos += 2;
-    let is_execsql = proc_id == 10 || proc_name.to_lowercase().contains("sp_executesql");
-    let is_prepexec = proc_id == 13 || proc_name.to_lowercase().contains("sp_prepexec");
-    if !is_execsql {
-        let what = if is_prepexec {
-            "sp_prepexec/sp_execute（服务端预处理句柄）"
-        } else {
-            "该存储过程 RPC"
-        };
-        return Ok(RpcRequest::Unsupported(format!(
-            "{} 暂不支持，请配置驱动使用 sp_executesql（mssql-jdbc: prepareMethod=executesql）",
-            what
-        )));
-    }
+    let name_lower = proc_name.to_ascii_lowercase();
+    let is_execsql = proc_id == 10 || name_lower.contains("sp_executesql");
+    let is_prepexec = proc_id == 13 || proc_id == 14 || name_lower.contains("sp_prepexec");
+    let is_prepare = proc_id == 11 || name_lower.contains("sp_prepare");
+    let is_execute = proc_id == 12 || name_lower.contains("sp_execute");
+    let is_unprepare = proc_id == 15 || name_lower.contains("sp_unprepare");
+    let is_catalog = is_catalog_proc(&name_lower);
+
     // 参数流
     let mut params: Vec<(String, RpcParamValue)> = Vec::new();
     while pos < payload.len() {
@@ -441,7 +472,63 @@ pub fn parse_rpc(payload: &[u8]) -> Result<RpcRequest, EngineError> {
             Err(e) => return Err(e),
         }
     }
-    // sp_executesql(@stmt, @params?, 值...)
+
+    // 分类派发（注意 "sp_executesql" 包含 "sp_execute" 子串，须先判 execsql）
+    if is_execsql {
+        return parse_execsql(params);
+    }
+    if is_prepexec {
+        let sql = param_str(&params, 2, "stmt")
+            .ok_or_else(|| EngineError::general("sp_prepexec: missing @stmt parameter"))?
+            .to_string();
+        let handle = param_int(&params, 0, "handle").unwrap_or(0) as i32;
+        let values = rpc_values(&params, 3);
+        return Ok(RpcRequest::PrepExec {
+            sql,
+            values,
+            handle,
+        });
+    }
+    if is_prepare {
+        let sql = param_str(&params, 2, "stmt")
+            .ok_or_else(|| EngineError::general("sp_prepare: missing @stmt parameter"))?
+            .to_string();
+        return Ok(RpcRequest::Prepare { sql });
+    }
+    if is_execute {
+        let handle = param_int(&params, 0, "handle")
+            .ok_or_else(|| EngineError::general("sp_execute: missing @handle parameter"))?
+            as i32;
+        let values = rpc_values(&params, 1);
+        return Ok(RpcRequest::Execute { handle, values });
+    }
+    if is_unprepare {
+        let handle = param_int(&params, 0, "handle")
+            .ok_or_else(|| EngineError::general("sp_unprepare: missing @handle parameter"))?
+            as i32;
+        return Ok(RpcRequest::Unprepare { handle });
+    }
+    if is_catalog {
+        let bare = name_lower
+            .rsplit('.')
+            .next()
+            .unwrap_or(&name_lower)
+            .to_string();
+        return Ok(RpcRequest::Catalog {
+            proc: bare,
+            params,
+        });
+    }
+    let what = if !proc_name.is_empty() {
+        format!("存储过程 {}", proc_name)
+    } else {
+        format!("存储过程 (proc_id={})", proc_id)
+    };
+    Ok(RpcRequest::Unsupported(format!("{} 暂不支持", what)))
+}
+
+/// sp_executesql(@stmt, @params?, 值...)：提取语句与参数值。
+fn parse_execsql(params: Vec<(String, RpcParamValue)>) -> Result<RpcRequest, EngineError> {
     let mut iter = params.into_iter();
     let sql = match iter.next() {
         Some((_, RpcParamValue::Str(s))) => s,
@@ -452,27 +539,111 @@ pub fn parse_rpc(payload: &[u8]) -> Result<RpcRequest, EngineError> {
         }
     };
     let mut values = Vec::new();
-    for (_, v) in iter {
-        // 第二个字符串参数若是参数声明（@P1 int,...）则跳过
+    for (name, v) in iter {
+        // 第二个字符串参数若是参数声明（@P1 int,...）则跳过；命名 @params 同样跳过
         if values.is_empty() {
-            if let RpcParamValue::Str(s) = &v {
-                if s.contains('@')
-                    && (s.contains("int")
-                        || s.contains("nvarchar")
-                        || s.contains("varchar")
-                        || s.contains("bigint")
-                        || s.contains("datetime")
-                        || s.contains("float")
-                        || s.contains("bit")
-                        || s.contains("decimal"))
-                {
-                    continue;
-                }
+            let skip = if name.eq_ignore_ascii_case("@params")
+                || name.eq_ignore_ascii_case("params")
+            {
+                true
+            } else if let RpcParamValue::Str(s) = &v {
+                is_param_decl(s)
+            } else {
+                false
+            };
+            if skip {
+                continue;
             }
         }
         values.push(v);
     }
     Ok(RpcRequest::ExecSql { sql, values })
+}
+
+fn is_param_decl(s: &str) -> bool {
+    s.contains('@')
+        && (s.contains("int")
+            || s.contains("nvarchar")
+            || s.contains("varchar")
+            || s.contains("bigint")
+            || s.contains("datetime")
+            || s.contains("float")
+            || s.contains("bit")
+            || s.contains("decimal"))
+}
+
+fn strip_at(s: &str) -> &str {
+    s.strip_prefix('@').unwrap_or(s)
+}
+
+/// 按参数名（忽略大小写与 @ 前缀）取字符串值；找不到时按固定索引回退。
+fn param_str<'a>(
+    params: &'a [(String, RpcParamValue)],
+    idx: usize,
+    name: &str,
+) -> Option<&'a str> {
+    for (n, v) in params {
+        if strip_at(n).eq_ignore_ascii_case(name) {
+            if let RpcParamValue::Str(s) = v {
+                return Some(s.as_str());
+            }
+        }
+    }
+    params.get(idx).and_then(|(_, v)| match v {
+        RpcParamValue::Str(s) => Some(s.as_str()),
+        _ => None,
+    })
+}
+
+/// 按参数名取整数值；找不到时按固定索引回退。
+fn param_int(params: &[(String, RpcParamValue)], idx: usize, name: &str) -> Option<i64> {
+    for (n, v) in params {
+        if strip_at(n).eq_ignore_ascii_case(name) {
+            if let RpcParamValue::Int(i) = v {
+                return Some(*i);
+            }
+        }
+    }
+    params.get(idx).and_then(|(_, v)| match v {
+        RpcParamValue::Int(i) => Some(*i),
+        _ => None,
+    })
+}
+
+/// 提取 RPC 参数值列表：优先按名排除元参数（handle/params/stmt/options）；
+/// 若所有参数均无名，则按固定前导参数个数跳过。
+fn rpc_values(params: &[(String, RpcParamValue)], leading: usize) -> Vec<RpcParamValue> {
+    let named = params.iter().any(|(n, _)| !n.is_empty());
+    if named {
+        params
+            .iter()
+            .filter(|(n, _)| {
+                let k = strip_at(n).to_ascii_lowercase();
+                !matches!(k.as_str(), "handle" | "params" | "stmt" | "options")
+            })
+            .map(|(_, v)| v.clone())
+            .collect()
+    } else {
+        params
+            .iter()
+            .skip(leading)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+}
+
+/// 是否为目标目录存储过程名（忽略 schema 前缀）。
+fn is_catalog_proc(name_lower: &str) -> bool {
+    let bare = name_lower.rsplit('.').next().unwrap_or(name_lower);
+    matches!(
+        bare,
+        "sp_tables"
+            | "sp_columns"
+            | "sp_databases"
+            | "sp_pkeys"
+            | "sp_fkeys"
+            | "sp_stored_procedures"
+    )
 }
 
 /// 解析单个 RPC 参数的 TYPE_INFO 与值。所有读取带边界检查：
@@ -485,7 +656,11 @@ fn parse_rpc_param(payload: &[u8], pos: &mut usize) -> Result<RpcParamValue, Eng
     let type_id = payload[*pos];
     *pos += 1;
     match type_id {
+        // 未类型化 NULL：mssql-jdbc 在 setObject(null) 且 JDBC 类型未知时发送 SSType.UNKNOWN=0x00；
+        // NULLTYPE=0x1F。两者均仅有类型字节、无后续数据。
+        0x00 | 0x1F => Ok(RpcParamValue::Null),
         // 变长字符串：NVARCHAR(0xE7)/VARCHAR(0xA7)/NCHAR(0xEF)/CHAR(0xAF)
+        // 结构：2B maxlen + 5B collation + 2B 长度 + 数据
         0xE7 | 0xA7 | 0xEF | 0xAF => {
             if *pos + 7 > payload.len() {
                 return Err(truncated());
@@ -494,9 +669,10 @@ fn parse_rpc_param(payload: &[u8], pos: &mut usize) -> Result<RpcParamValue, Eng
             *pos += 5; // collation
             read_var_value(payload, pos, type_id == 0xE7 || type_id == 0xEF)
         }
-        // 变长数值：INTN(0x26)/FLOATN(0x6D)/BITN(0x68)/NUMERICN(0x6C)/DECIMALN(0x6A)
-        //          /DATETIMEN(0x6F)/DATEN(0x28)/MONEYN(0x6E)
-        0x26 | 0x6D | 0x68 | 0x6C | 0x6A | 0x6F | 0x28 | 0x6E => {
+        // 变长数值：INTN(0x26)/FLTN(0x6D)/BITN(0x68)/DECIMALN(0x6C)/NUMERICN(0x6A)
+        //          /MONEYN(0x6F)/DATETIMEN(0x6E)
+        // 结构：1B maxlen [+1B scale(仅 0x6C/0x6A)] + 1B 长度 + 数据
+        0x26 | 0x6D | 0x68 | 0x6C | 0x6A | 0x6F | 0x6E => {
             if *pos + 1 > payload.len() {
                 return Err(truncated());
             }
@@ -543,14 +719,92 @@ fn parse_rpc_param(payload: &[u8], pos: &mut usize) -> Result<RpcParamValue, Eng
                 })),
                 _ => {
                     let _ = max_len;
-                    Ok(RpcParamValue::Str(decode_utf16le(bytes)))
+                    // DECIMALN/NUMERICN/MONEYN/DATETIMEN：二进制编码，值不参与文本替换
+                    Ok(RpcParamValue::Null)
                 }
             }
         }
-        other => Err(EngineError::unsupported(format!(
-            "RPC 参数类型 0x{:02X} 暂不支持",
-            other
-        ))),
+        // 定长整型：INT1(0x30)/BIT(0x32)/INT2(0x34)/INT4(0x38)/INT8(0x7F)
+        0x30 | 0x32 | 0x34 | 0x38 | 0x7F => {
+            let size = match type_id {
+                0x30 | 0x32 => 1,
+                0x34 => 2,
+                0x38 => 4,
+                _ => 8,
+            };
+            if *pos + size > payload.len() {
+                return Err(truncated());
+            }
+            let bytes = &payload[*pos..*pos + size];
+            *pos += size;
+            let v = match size {
+                1 => bytes[0] as i8 as i64,
+                2 => i16::from_le_bytes([bytes[0], bytes[1]]) as i64,
+                4 => i32::from_le_bytes(bytes.try_into().map_err(|_| truncated())?) as i64,
+                _ => i64::from_le_bytes(bytes.try_into().map_err(|_| truncated())?),
+            };
+            Ok(RpcParamValue::Int(v))
+        }
+        // 变长二进制：VARBINARY(0xA5)/BINARY(0xAD)：1B maxlen + 1B 长度 + 数据，
+        // 值不参与文本替换，仅按长度跳过。
+        0xA5 | 0xAD => {
+            if *pos + 2 > payload.len() {
+                return Err(truncated());
+            }
+            *pos += 1; // maxlen
+            let len = payload[*pos] as usize;
+            *pos += 1;
+            if len == 0 {
+                return Ok(RpcParamValue::Null);
+            }
+            if *pos + len > payload.len() {
+                return Err(truncated());
+            }
+            *pos += len;
+            Ok(RpcParamValue::Null)
+        }
+        // 定长浮点：FLT4(0x3B)/FLT8(0x3E)
+        0x3B | 0x3E => {
+            let size = if type_id == 0x3B { 4 } else { 8 };
+            if *pos + size > payload.len() {
+                return Err(truncated());
+            }
+            let bytes = &payload[*pos..*pos + size];
+            *pos += size;
+            let v = if size == 4 {
+                f32::from_le_bytes(bytes.try_into().map_err(|_| truncated())?) as f64
+            } else {
+                f64::from_le_bytes(bytes.try_into().map_err(|_| truncated())?)
+            };
+            Ok(RpcParamValue::Float(v))
+        }
+        // 定长其它：GUID(0x24,16B)/DATE(0x28,3B)/DATETIME4(0x3A,4B)/MONEY4(0x3C,4B)
+        //          /DATETIME(0x3D,8B)/MONEY(0x3F,8B)：按固定宽度跳过，值不参与文本替换。
+        0x24 | 0x28 | 0x3A | 0x3C | 0x3D | 0x3F => {
+            let size = match type_id {
+                0x24 => 16,
+                0x28 => 3,
+                0x3A | 0x3C => 4,
+                _ => 8,
+            };
+            if *pos + size > payload.len() {
+                return Err(truncated());
+            }
+            *pos += size;
+            Ok(RpcParamValue::Null)
+        }
+        other => {
+            let ctx = &payload[*pos..];
+            debug!(
+                "tds rpc unknown param type 0x{:02X} context={:02x?}",
+                other,
+                &ctx[..ctx.len().min(64)]
+            );
+            Err(EngineError::unsupported(format!(
+                "RPC 参数类型 0x{:02X} 暂不支持",
+                other
+            )))
+        }
     }
 }
 
@@ -677,6 +931,81 @@ pub fn substitute_tsql_params(sql: &str, values: &[RpcParamValue]) -> String {
     out
 }
 
+/// 预处理语句参数替换：sp_prepexec/sp_prepare 的 @stmt 使用 @P1..@Pn 命名占位符
+/// （mssql-jdbc / ODBC 都会把 `?` 改写为 @Pn）；若客户端仍发 `?` 则回退到按序替换。
+pub fn substitute_prepared(sql: &str, values: &[RpcParamValue]) -> String {
+    if sql.to_ascii_lowercase().contains("@p") {
+        substitute_named_params(sql, values)
+    } else {
+        substitute_tsql_params(sql, values)
+    }
+}
+
+/// 将 @P1..@Pn 命名占位符按序替换为参数字面量（引号感知，字符串字面量内不替换）。
+fn substitute_named_params(sql: &str, values: &[RpcParamValue]) -> String {
+    let mut out = String::with_capacity(sql.len() + 32);
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut seg = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'[' => {
+                let close = if bytes[i] == b'[' { b']' } else { bytes[i] };
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && close != b']' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == close {
+                        break;
+                    }
+                    i += 1;
+                }
+                i = (i + 1).min(bytes.len());
+            }
+            b'@' => {
+                // 读 @P<n> 名称
+                let start = i;
+                let mut j = i + 1;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                let token = &sql[start..j];
+                if let Some(n) = parse_p_index(token) {
+                    out.push_str(&sql[seg..start]);
+                    out.push_str(
+                        &values
+                            .get(n - 1)
+                            .map(|v| v.to_literal())
+                            .unwrap_or_else(|| "NULL".into()),
+                    );
+                    i = j;
+                    seg = i;
+                    continue;
+                }
+                i = j;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&sql[seg..]);
+    out
+}
+
+/// 解析 "@P1"/"@p2" → Some(1)/Some(2)；非 @P<n> 返回 None。
+fn parse_p_index(token: &str) -> Option<usize> {
+    let rest = token.strip_prefix('@')?;
+    let digits = rest
+        .strip_prefix(|c: char| c == 'P' || c == 'p')?;
+    let n: usize = digits.parse().ok()?;
+    if n > 0 {
+        Some(n)
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // T-SQL SELECT TOP 重写
 // ---------------------------------------------------------------------------
@@ -790,8 +1119,422 @@ pub fn rewrite_tsql_top(sql: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// 目录存储过程（ODBC 规范结果集）
+// ---------------------------------------------------------------------------
+
+/// 取目录存储过程的字符串参数（NULL 视作未提供）。
+fn catalog_param(params: &[(String, RpcParamValue)], name: &str) -> Option<String> {
+    for (n, v) in params {
+        if strip_at(n).eq_ignore_ascii_case(name) {
+            return match v {
+                RpcParamValue::Null => None,
+                RpcParamValue::Int(i) => Some(i.to_string()),
+                RpcParamValue::Float(f) => Some(f.to_string()),
+                RpcParamValue::Str(s) => Some(s.clone()),
+            };
+        }
+    }
+    None
+}
+
+/// 从 gen_tables/gen_columns 结果行取指定列的值。
+fn row_value(columns: &[EngineColumn], row: &[Option<String>], name: &str) -> Option<String> {
+    let idx = columns.iter().position(|c| c.name == name)?;
+    row.get(idx).cloned().flatten()
+}
+
+/// SQL LIKE 通配匹配（% = 任意序列，_ = 单字符；大小写不敏感）。
+fn like_matches(pattern: &str, value: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let v: Vec<char> = value.to_lowercase().chars().collect();
+    let (mut pi, mut vi) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while vi < v.len() {
+        if pi < p.len() && (p[pi] == '_' || p[pi] == v[vi]) {
+            pi += 1;
+            vi += 1;
+        } else if pi < p.len() && p[pi] == '%' {
+            star = pi;
+            mark = vi;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            vi = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '%' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// 过滤辅助：未提供或空串均视作不过滤。
+fn filter_opt(value: &str, pattern: Option<&str>) -> bool {
+    match pattern {
+        None => true,
+        Some(p) if p.is_empty() => true,
+        Some(p) => like_matches(p, value),
+    }
+}
+
+/// 类型全名取基础名（"varchar(255)" → "varchar"）。
+fn type_base(t: &str) -> &str {
+    t.split('(').next().unwrap_or(t).trim()
+}
+
+fn is_char_type(base: &str) -> bool {
+    matches!(
+        base,
+        "char"
+            | "varchar"
+            | "nchar"
+            | "nvarchar"
+            | "text"
+            | "tinytext"
+            | "mediumtext"
+            | "longtext"
+            | "binary"
+            | "varbinary"
+            | "blob"
+            | "tinyblob"
+            | "mediumblob"
+            | "longblob"
+    )
+}
+
+/// 数值类型（decimal/numeric）的 (precision, scale)，其余返回 None。
+fn numeric_precision_scale(col_type: &str) -> (Option<i64>, Option<i64>) {
+    let base = type_base(col_type).to_ascii_lowercase();
+    if base != "decimal" && base != "numeric" {
+        return (None, None);
+    }
+    let open = col_type.find('(');
+    let close = col_type.find(')');
+    if let (Some(o), Some(c)) = (open, close) {
+        let inner = &col_type[o + 1..c];
+        let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+        let p = parts.first().and_then(|s| s.parse::<i64>().ok());
+        let s = parts.get(1).and_then(|s| s.parse::<i64>().ok());
+        (p, s)
+    } else {
+        (None, None)
+    }
+}
+
+/// MySQL 基础类型 → ODBC SQL 类型码。
+fn odbc_type(base: &str) -> i32 {
+    match base {
+        "tinyint" => -6,
+        "smallint" => 5,
+        "int" | "integer" | "mediumint" => 4,
+        "bigint" => -5,
+        "decimal" | "numeric" => 3,
+        "float" => 6,
+        "double" | "real" => 8,
+        "bit" => -7,
+        "char" => 1,
+        "varchar" => 12,
+        "nchar" => -8,
+        "nvarchar" => -9,
+        "text" | "tinytext" | "mediumtext" | "longtext" | "json" => -1,
+        "binary" => -2,
+        "varbinary" => -3,
+        "blob" | "tinyblob" | "mediumblob" | "longblob" => -4,
+        "date" => 91,
+        "time" => 92,
+        "datetime" | "timestamp" | "datetime2" | "smalldatetime" => 93,
+        "year" => 5,
+        "enum" | "set" => 12,
+        _ => 1111, // SQL_OTHER
+    }
+}
+
+fn sp_databases_result(state: &Arc<ServerState>) -> (Vec<String>, Vec<Vec<Option<String>>>) {
+    let cols = vec![
+        "DATABASE_NAME".to_string(),
+        "DATABASE_SIZE".to_string(),
+        "REMARKS".to_string(),
+    ];
+    let meta = state.metadata();
+    let mut rows = Vec::new();
+    for name in meta.schema_names() {
+        rows.push(vec![Some(name.to_string()), None, None]);
+    }
+    (cols, rows)
+}
+
+fn sp_tables_result(
+    state: &Arc<ServerState>,
+    params: &[(String, RpcParamValue)],
+) -> (Vec<String>, Vec<Vec<Option<String>>>) {
+    let cols = vec![
+        "TABLE_QUALIFIER".to_string(),
+        "TABLE_OWNER".to_string(),
+        "TABLE_NAME".to_string(),
+        "TABLE_TYPE".to_string(),
+        "REMARKS".to_string(),
+    ];
+    let table_name = catalog_param(params, "table_name");
+    let table_owner = catalog_param(params, "table_owner");
+    let table_type = catalog_param(params, "table_type");
+    let (gcols, grows) = gen_tables(state);
+    let mut rows = Vec::new();
+    for r in &grows {
+        let schema = row_value(&gcols, r, "TABLE_SCHEMA");
+        let tname = row_value(&gcols, r, "TABLE_NAME");
+        let ttype = row_value(&gcols, r, "TABLE_TYPE").unwrap_or_default();
+        let schema_s = schema.as_deref().unwrap_or("");
+        let tname_s = tname.as_deref().unwrap_or("");
+        if !filter_opt(schema_s, table_owner.as_deref()) {
+            continue;
+        }
+        if !filter_opt(tname_s, table_name.as_deref()) {
+            continue;
+        }
+        // 归一为 ODBC TABLE_TYPE（"BASE TABLE" → "TABLE"）
+        let ttype_odbc = if ttype == "BASE TABLE" { "TABLE" } else { &ttype };
+        if let Some(tt) = table_type.as_deref() {
+            if !tt.is_empty() {
+                let tt_norm = tt.replace('\'', "");
+                if !tt_norm.split(',').map(str::trim).any(|s| s == ttype_odbc) {
+                    continue;
+                }
+            }
+        }
+        rows.push(vec![
+            row_value(&gcols, r, "TABLE_CATALOG"),
+            schema,
+            tname,
+            Some(ttype_odbc.to_string()),
+            None,
+        ]);
+    }
+    (cols, rows)
+}
+
+fn sp_columns_result(
+    state: &Arc<ServerState>,
+    params: &[(String, RpcParamValue)],
+) -> (Vec<String>, Vec<Vec<Option<String>>>) {
+    let cols = vec![
+        "TABLE_QUALIFIER",
+        "TABLE_OWNER",
+        "TABLE_NAME",
+        "COLUMN_NAME",
+        "DATA_TYPE",
+        "TYPE_NAME",
+        "PRECISION",
+        "LENGTH",
+        "SCALE",
+        "RADIX",
+        "NULLABLE",
+        "REMARKS",
+        "COLUMN_DEF",
+        "SQL_DATA_TYPE",
+        "SQL_DATETIME_SUB",
+        "CHAR_OCTET_LENGTH",
+        "ORDINAL_POSITION",
+        "IS_NULLABLE",
+        "SS_DATA_TYPE",
+    ]
+    .into_iter()
+    .map(|s| s.to_string())
+    .collect();
+    let table_name = catalog_param(params, "table_name");
+    let table_owner = catalog_param(params, "table_owner");
+    let column_name = catalog_param(params, "column_name");
+    let (gcols, grows) = gen_columns(state);
+    let mut rows = Vec::new();
+    for r in &grows {
+        let schema = row_value(&gcols, r, "TABLE_SCHEMA");
+        let tname = row_value(&gcols, r, "TABLE_NAME");
+        let cname = row_value(&gcols, r, "COLUMN_NAME");
+        if !filter_opt(schema.as_deref().unwrap_or(""), table_owner.as_deref()) {
+            continue;
+        }
+        if !filter_opt(tname.as_deref().unwrap_or(""), table_name.as_deref()) {
+            continue;
+        }
+        if !filter_opt(cname.as_deref().unwrap_or(""), column_name.as_deref()) {
+            continue;
+        }
+        let data_type = row_value(&gcols, r, "DATA_TYPE").unwrap_or_default();
+        let col_type = row_value(&gcols, r, "COLUMN_TYPE").unwrap_or_default();
+        let is_nullable = row_value(&gcols, r, "IS_NULLABLE").unwrap_or_default();
+        let ordinal = row_value(&gcols, r, "ORDINAL_POSITION").unwrap_or_default();
+        let col_default = row_value(&gcols, r, "COLUMN_DEF");
+        let char_max = row_value(&gcols, r, "CHARACTER_MAXIMUM_LENGTH")
+            .and_then(|s| s.parse::<i64>().ok());
+        let base = data_type.to_ascii_lowercase();
+        let odbc = odbc_type(&base);
+        let is_char = is_char_type(&base);
+        let is_wide = matches!(base.as_str(), "nchar" | "nvarchar");
+        let (num_prec, scale) = numeric_precision_scale(&col_type);
+        let precision: Option<i64> = if matches!(base.as_str(), "decimal" | "numeric") {
+            num_prec
+        } else if is_char {
+            char_max
+        } else if base == "tinyint" {
+            Some(3)
+        } else if base == "smallint" {
+            Some(5)
+        } else if base == "int" || base == "integer" || base == "mediumint" {
+            Some(10)
+        } else if base == "bigint" {
+            Some(19)
+        } else {
+            None
+        };
+        let nullable = if is_nullable == "YES" { 1 } else { 0 };
+        let is_numeric = matches!(
+            base.as_str(),
+            "int"
+                | "integer"
+                | "bigint"
+                | "smallint"
+                | "tinyint"
+                | "decimal"
+                | "numeric"
+                | "float"
+                | "double"
+                | "real"
+                | "year"
+        );
+        rows.push(vec![
+            row_value(&gcols, r, "TABLE_CATALOG"),
+            schema,
+            tname,
+            cname,
+            Some(odbc.to_string()),
+            Some(base.clone()),
+            precision.map(|n| n.to_string()),
+            char_max.map(|n| n.to_string()),
+            scale.map(|n| n.to_string()),
+            if is_numeric {
+                Some("10".to_string())
+            } else {
+                None
+            },
+            Some(nullable.to_string()),
+            None,
+            col_default,
+            Some(odbc.to_string()),
+            None,
+            char_max.map(|n| if is_wide { n * 2 } else { n }.to_string()),
+            Some(ordinal),
+            Some(is_nullable),
+            Some(odbc.to_string()),
+        ]);
+    }
+    (cols, rows)
+}
+
+fn sp_pkeys_result(
+    state: &Arc<ServerState>,
+    params: &[(String, RpcParamValue)],
+) -> (Vec<String>, Vec<Vec<Option<String>>>) {
+    let cols = vec![
+        "TABLE_QUALIFIER",
+        "TABLE_OWNER",
+        "TABLE_NAME",
+        "COLUMN_NAME",
+        "KEY_SEQ",
+        "PK_NAME",
+    ]
+    .into_iter()
+    .map(|s| s.to_string())
+    .collect();
+    let table_name = catalog_param(params, "table_name");
+    let table_owner = catalog_param(params, "table_owner");
+    let (gcols, grows) = gen_columns(state);
+    let mut seq: HashMap<(String, String), i64> = HashMap::new();
+    let mut rows = Vec::new();
+    for r in &grows {
+        let col_key = row_value(&gcols, r, "COLUMN_KEY").unwrap_or_default();
+        if col_key != "PRI" {
+            continue;
+        }
+        let schema = row_value(&gcols, r, "TABLE_SCHEMA");
+        let tname = row_value(&gcols, r, "TABLE_NAME");
+        let cname = row_value(&gcols, r, "COLUMN_NAME");
+        if !filter_opt(schema.as_deref().unwrap_or(""), table_owner.as_deref()) {
+            continue;
+        }
+        if !filter_opt(tname.as_deref().unwrap_or(""), table_name.as_deref()) {
+            continue;
+        }
+        let key = (
+            schema.as_deref().unwrap_or("").to_string(),
+            tname.as_deref().unwrap_or("").to_string(),
+        );
+        let n = seq.entry(key).or_insert(0);
+        *n += 1;
+        rows.push(vec![
+            row_value(&gcols, r, "TABLE_CATALOG"),
+            schema,
+            tname.clone(),
+            cname,
+            Some(n.to_string()),
+            tname.map(|t| format!("PK_{}", t)),
+        ]);
+    }
+    (cols, rows)
+}
+
+fn sp_fkeys_result() -> (Vec<String>, Vec<Vec<Option<String>>>) {
+    let cols = vec![
+        "PKTABLE_QUALIFIER",
+        "PKTABLE_OWNER",
+        "PKTABLE_NAME",
+        "PKCOLUMN_NAME",
+        "FKTABLE_QUALIFIER",
+        "FKTABLE_OWNER",
+        "FKTABLE_NAME",
+        "FKCOLUMN_NAME",
+        "KEY_SEQ",
+        "UPDATE_RULE",
+        "DELETE_RULE",
+        "FK_NAME",
+        "PK_NAME",
+        "DEFERRABILITY",
+    ]
+    .into_iter()
+    .map(|s| s.to_string())
+    .collect();
+    // MyCat 无外键元数据，返回空结果集。
+    (cols, Vec::new())
+}
+
+fn sp_stored_procedures_result() -> (Vec<String>, Vec<Vec<Option<String>>>) {
+    let cols = vec![
+        "PROCEDURE_QUALIFIER",
+        "PROCEDURE_OWNER",
+        "PROCEDURE_NAME",
+        "NUM_INPUT_PARAMS",
+        "NUM_OUTPUT_PARAMS",
+        "NUM_RESULT_SETS",
+        "REMARKS",
+        "PROCEDURE_TYPE",
+    ]
+    .into_iter()
+    .map(|s| s.to_string())
+    .collect();
+    // MyCat 无存储过程元数据，返回空结果集。
+    (cols, Vec::new())
+}
+
+// ---------------------------------------------------------------------------
 // 连接处理
 // ---------------------------------------------------------------------------
+
+/// 服务端预处理语句（sp_prepare / sp_prepexec）。
+#[derive(Clone)]
+struct PreparedStmt {
+    sql: String,
+}
 
 pub struct TdsFrontend {
     socket: TcpStream,
@@ -802,6 +1545,9 @@ pub struct TdsFrontend {
     /// the final packet).
     stream_packet_id: u8,
     proc: Option<Arc<crate::state::ProcessInfo>>,
+    /// 服务端预处理句柄 → 语句文本。
+    prepared: HashMap<i32, PreparedStmt>,
+    next_prep_handle: i32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -832,6 +1578,8 @@ pub async fn serve_tds_connection(
         packet_id: 1,
         stream_packet_id: 1,
         proc: None,
+        prepared: HashMap::new(),
+        next_prep_handle: 1,
     };
     info!(conn_id, peer = %peer, "sqlserver(TDS) client connected");
     let result = fe.run(prefeed, kill_handle).await;
@@ -885,15 +1633,8 @@ impl TdsFrontend {
                     self.execute(&sql).await?;
                 }
                 TDS_RPC_REQUEST => match parse_rpc(&payload) {
-                    Ok(RpcRequest::ExecSql { sql, values }) => {
-                        let final_sql = substitute_tsql_params(&sql, &values);
-                        self.execute(&final_sql).await?;
-                    }
-                    Ok(RpcRequest::Unsupported(msg)) => {
-                        let mut out = Vec::new();
-                        token_error(1, &msg, &mut out);
-                        token_done(0, 0, 0, &mut out);
-                        self.send(TDS_TABULAR_RESULT, &out).await?;
+                    Ok(req) => {
+                        self.handle_rpc(req).await?;
                     }
                     Err(e) => {
                         let mut out = Vec::new();
@@ -1069,36 +1810,7 @@ impl TdsFrontend {
         };
         match result {
             Ok(EngineStreamOutcome::Outcomes(outcomes)) => {
-                let mut out = Vec::new();
-                let last = outcomes.len().saturating_sub(1);
-                for (i, outcome) in outcomes.iter().enumerate() {
-                    let more = i < last;
-                    match outcome {
-                        EngineOutcome::Rows { columns, rows } => {
-                            let names: Vec<String> =
-                                columns.iter().map(|c| c.name.clone()).collect();
-                            token_colmetadata(&names, &mut out);
-                            for row in rows {
-                                token_row(row, &mut out);
-                            }
-                            token_done(
-                                if more { 0x0001 } else { 0x0010 },
-                                0xC1,
-                                rows.len() as u64,
-                                &mut out,
-                            );
-                        }
-                        EngineOutcome::Ok { affected_rows, .. } => {
-                            token_done(
-                                if more { 0x0011 } else { 0x0010 },
-                                0xC1,
-                                *affected_rows,
-                                &mut out,
-                            );
-                        }
-                    }
-                }
-                self.send(TDS_TABULAR_RESULT, &out).await?;
+                self.send_outcomes(&outcomes, None).await?;
             }
             Ok(EngineStreamOutcome::Stream(mut stream)) => {
                 let names: Vec<String> = stream.columns.iter().map(|c| c.name.clone()).collect();
@@ -1151,6 +1863,198 @@ impl TdsFrontend {
             }
         }
         Ok(())
+    }
+
+    /// 分配服务端预处理句柄。
+    fn alloc_prep_handle(&mut self, sql: String) -> i32 {
+        let handle = self.next_prep_handle;
+        self.next_prep_handle += 1;
+        self.prepared.insert(handle, PreparedStmt { sql });
+        handle
+    }
+
+    /// RPC 请求派发（在 run 循环中调用；错误以 tabular ERROR+DONE 回写，不关闭连接）。
+    async fn handle_rpc(&mut self, req: RpcRequest) -> Result<(), TdsError> {
+        match req {
+            RpcRequest::ExecSql { sql, values } => {
+                let final_sql = substitute_tsql_params(&sql, &values);
+                self.execute(&final_sql).await
+            }
+            RpcRequest::Prepare { sql } => {
+                let handle = self.alloc_prep_handle(sql);
+                self.send_handle_only(handle).await
+            }
+            RpcRequest::PrepExec {
+                sql,
+                values,
+                handle,
+            } => {
+                // sp_prepexec 的 @handle 为输入输出：若客户端已提供有效句柄则复用，否则新分配。
+                let h = if handle > 0 && self.prepared.contains_key(&handle) {
+                    handle
+                } else {
+                    self.alloc_prep_handle(sql.clone())
+                };
+                let final_sql = substitute_prepared(&sql, &values);
+                self.execute_with_handle(&final_sql, h).await
+            }
+            RpcRequest::Execute { handle, values } => {
+                let sql = match self.prepared.get(&handle).cloned() {
+                    Some(p) => p.sql,
+                    None => {
+                        let mut out = Vec::new();
+                        token_error(
+                            8179,
+                            &format!("The prepared statement handle {} is invalid.", handle),
+                            &mut out,
+                        );
+                        token_done(0, 0, 0, &mut out);
+                        return self.send(TDS_TABULAR_RESULT, &out).await;
+                    }
+                };
+                let final_sql = substitute_prepared(&sql, &values);
+                self.execute(&final_sql).await
+            }
+            RpcRequest::Unprepare { handle } => {
+                self.prepared.remove(&handle);
+                let mut out = Vec::new();
+                token_done(0x0010, 0xC1, 0, &mut out);
+                self.send(TDS_TABULAR_RESULT, &out).await
+            }
+            RpcRequest::Catalog { proc, params } => {
+                let (columns, rows) = match self.build_catalog(&proc, &params) {
+                    Ok(cr) => cr,
+                    Err(e) => {
+                        let mut out = Vec::new();
+                        token_error(1, &e.message, &mut out);
+                        token_done(0, 0, 0, &mut out);
+                        return self.send(TDS_TABULAR_RESULT, &out).await;
+                    }
+                };
+                self.send_result_set(&columns, &rows).await
+            }
+            RpcRequest::Unsupported(msg) => {
+                let mut out = Vec::new();
+                token_error(1, &msg, &mut out);
+                token_done(0, 0, 0, &mut out);
+                self.send(TDS_TABULAR_RESULT, &out).await
+            }
+        }
+    }
+
+    /// 将多个 EngineOutcome 序列化为 tabular 消息。
+    /// trailer 存在时：结果 DONE 带 DONE_MORE，末尾追加 trailer。
+    async fn send_outcomes(
+        &mut self,
+        outcomes: &[EngineOutcome],
+        trailer: Option<Vec<u8>>,
+    ) -> Result<(), TdsError> {
+        let mut out = Vec::new();
+        let last = outcomes.len().saturating_sub(1);
+        let has_trailer = trailer.is_some();
+        for (i, outcome) in outcomes.iter().enumerate() {
+            let more = i < last || has_trailer;
+            match outcome {
+                EngineOutcome::Rows { columns, rows } => {
+                    let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+                    token_colmetadata(&names, &mut out);
+                    for row in rows {
+                        token_row(row, &mut out);
+                    }
+                    token_done(
+                        if more { 0x0001 } else { 0x0010 },
+                        0xC1,
+                        rows.len() as u64,
+                        &mut out,
+                    );
+                }
+                EngineOutcome::Ok { affected_rows, .. } => {
+                    token_done(
+                        if more { 0x0011 } else { 0x0010 },
+                        0xC1,
+                        *affected_rows,
+                        &mut out,
+                    );
+                }
+            }
+        }
+        if let Some(t) = trailer {
+            out.extend_from_slice(&t);
+        }
+        self.send(TDS_TABULAR_RESULT, &out).await
+    }
+
+    /// 目录存储过程结果集：COLMETADATA + 行 + 最终 DONE。
+    async fn send_result_set(
+        &mut self,
+        columns: &[String],
+        rows: &[Vec<Option<String>>],
+    ) -> Result<(), TdsError> {
+        let mut out = Vec::new();
+        token_colmetadata(columns, &mut out);
+        for row in rows {
+            token_row(row, &mut out);
+        }
+        token_done(0x0010, 0xC1, rows.len() as u64, &mut out);
+        self.send(TDS_TABULAR_RESULT, &out).await
+    }
+
+    /// 返回预处理句柄（无结果集）：RETURNVALUE(@handle, OUTPUT) + DONE。
+    async fn send_handle_only(&mut self, handle: i32) -> Result<(), TdsError> {
+        let mut out = Vec::new();
+        token_returnvalue(1, "handle", 0x01, handle, &mut out);
+        token_done(0x0010, 0xC1, 0, &mut out);
+        self.send(TDS_TABULAR_RESULT, &out).await
+    }
+
+    /// 执行预处理语句，并在结果后追加 RETURNVALUE + 最终 DONE（sp_prepexec 语义）。
+    async fn execute_with_handle(&mut self, sql: &str, handle: i32) -> Result<(), TdsError> {
+        if is_tsql_session_set(sql) {
+            return self.send_handle_only(handle).await;
+        }
+        let sql = rewrite_tsql_top(sql);
+        match execute_sql(&self.state, &mut self.sess, &sql).await {
+            Ok(outcomes) => {
+                let mut trailer = Vec::new();
+                token_returnvalue(1, "handle", 0x01, handle, &mut trailer);
+                token_done(0x0010, 0xC1, 0, &mut trailer);
+                self.send_outcomes(&outcomes, Some(trailer)).await
+            }
+            Err(e) => {
+                self.state.stats.incr_error();
+                let mut out = Vec::new();
+                token_error(
+                    e.errno as u32,
+                    &format!("[{}] {}", e.sqlstate, e.message),
+                    &mut out,
+                );
+                token_done(0, 0, 0, &mut out);
+                self.send(TDS_TABULAR_RESULT, &out).await
+            }
+        }
+    }
+
+    /// 目录存储过程 → (列名, 行)。
+    fn build_catalog(
+        &self,
+        proc: &str,
+        params: &[(String, RpcParamValue)],
+    ) -> Result<(Vec<String>, Vec<Vec<Option<String>>>), EngineError> {
+        let r = match proc {
+            "sp_databases" => sp_databases_result(&self.state),
+            "sp_tables" => sp_tables_result(&self.state, params),
+            "sp_columns" => sp_columns_result(&self.state, params),
+            "sp_pkeys" => sp_pkeys_result(&self.state, params),
+            "sp_fkeys" => sp_fkeys_result(),
+            "sp_stored_procedures" => sp_stored_procedures_result(),
+            other => {
+                return Err(EngineError::general(&format!(
+                    "存储过程 {} 暂不支持",
+                    other
+                )))
+            }
+        };
+        Ok(r)
     }
 
     // ---- IO ----
@@ -1508,16 +2412,151 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_parse_rpc_prepexec_unsupported() {
+    /// 构造命名参数 RPC 载荷。`proc_name` 非空时用 ProcNameSwitch(0xFFFF)+B_VARCHAR，
+    /// 否则用数字 `proc_id`。
+    fn build_rpc(
+        proc_id: u16,
+        proc_name: Option<&str>,
+        params: &[(&str, RpcParamValue)],
+    ) -> Vec<u8> {
         let mut payload = Vec::new();
         payload.extend_from_slice(&8u32.to_le_bytes());
         payload.extend_from_slice(&0u32.to_le_bytes());
-        payload.extend_from_slice(&13u16.to_le_bytes()); // sp_prepexec
-        payload.extend_from_slice(&0u16.to_le_bytes());
+        if let Some(name) = proc_name {
+            payload.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            payload.extend_from_slice(&(name.chars().count() as u16).to_le_bytes());
+            payload.extend_from_slice(&encode_utf16le(name));
+        } else {
+            payload.extend_from_slice(&proc_id.to_le_bytes());
+        }
+        payload.extend_from_slice(&0u16.to_le_bytes()); // OptionFlags
+        for (name, v) in params {
+            payload.push(name.chars().count() as u8);
+            payload.extend_from_slice(&encode_utf16le(name));
+            payload.push(0); // status: input
+            match v {
+                RpcParamValue::Int(n) => {
+                    payload.push(0x26); // INTN
+                    payload.push(8);
+                    payload.push(8);
+                    payload.extend_from_slice(&n.to_le_bytes());
+                }
+                RpcParamValue::Str(s) => {
+                    payload.push(0xE7); // NVARCHAR
+                    payload.extend_from_slice(&8000u16.to_le_bytes());
+                    payload.extend_from_slice(&COLLATION);
+                    let bytes = encode_utf16le(s);
+                    payload.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+                    payload.extend_from_slice(&bytes);
+                }
+                RpcParamValue::Null => {
+                    payload.push(0xE7);
+                    payload.extend_from_slice(&8000u16.to_le_bytes());
+                    payload.extend_from_slice(&COLLATION);
+                    payload.extend_from_slice(&0xFFFFu16.to_le_bytes());
+                }
+                RpcParamValue::Float(_) => unimplemented!("test"),
+            }
+        }
+        payload
+    }
+
+    #[test]
+    fn test_parse_rpc_prepexec() {
+        let payload = build_rpc(
+            13,
+            None,
+            &[
+                ("@handle", RpcParamValue::Int(0)),
+                ("@params", RpcParamValue::Str("@P1 int".into())),
+                (
+                    "@stmt",
+                    RpcParamValue::Str("select * from t where id=@P1".into()),
+                ),
+                ("@P1", RpcParamValue::Int(7)),
+            ],
+        );
         match parse_rpc(&payload).unwrap() {
-            RpcRequest::Unsupported(msg) => assert!(msg.contains("sp_executesql")),
-            _ => panic!(),
+            RpcRequest::PrepExec {
+                sql,
+                values,
+                handle,
+            } => {
+                assert_eq!(sql, "select * from t where id=@P1");
+                assert_eq!(handle, 0);
+                assert_eq!(values, vec![RpcParamValue::Int(7)]);
+            }
+            other => panic!("expected PrepExec, got {:?}", std::mem::discriminant(&other)),
+        }
+    }
+
+    #[test]
+    fn test_parse_rpc_prepare() {
+        let payload = build_rpc(
+            11,
+            None,
+            &[
+                ("@handle", RpcParamValue::Int(0)),
+                ("@params", RpcParamValue::Str("@P1 int".into())),
+                (
+                    "@stmt",
+                    RpcParamValue::Str("select * from t where id=@P1".into()),
+                ),
+            ],
+        );
+        match parse_rpc(&payload).unwrap() {
+            RpcRequest::Prepare { sql } => assert_eq!(sql, "select * from t where id=@P1"),
+            other => panic!("expected Prepare, got {:?}", std::mem::discriminant(&other)),
+        }
+    }
+
+    #[test]
+    fn test_parse_rpc_prepexec_missing_stmt() {
+        let payload = build_rpc(13, None, &[]);
+        assert!(parse_rpc(&payload).is_err());
+    }
+
+    #[test]
+    fn test_parse_rpc_catalog_tables() {
+        let payload = build_rpc(
+            0,
+            Some("sp_tables"),
+            &[("", RpcParamValue::Str("%".into()))],
+        );
+        match parse_rpc(&payload).unwrap() {
+            RpcRequest::Catalog { proc, params } => {
+                assert_eq!(proc, "sp_tables");
+                assert_eq!(params.len(), 1);
+            }
+            other => panic!("expected Catalog, got {:?}", std::mem::discriminant(&other)),
+        }
+    }
+
+    #[test]
+    fn test_parse_rpc_untyped_null_param() {
+        // DBeaver/mssql-jdbc 在 setObject(null) 且 JDBC 类型未知时发送 SSType.UNKNOWN=0x00：
+        // 仅一个类型字节、无长度无值。应解析为 Null，而不是报“类型不支持”。
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&8u32.to_le_bytes()); // ALL_HEADERS total = 8
+        payload.extend_from_slice(&0u32.to_le_bytes()); // 无附加头
+        payload.extend_from_slice(&0xFFFFu16.to_le_bytes()); // ProcNameSwitch → 名字跟随
+        let name = "sp_tables";
+        payload.extend_from_slice(&(name.chars().count() as u16).to_le_bytes());
+        payload.extend_from_slice(&encode_utf16le(name));
+        payload.extend_from_slice(&0u16.to_le_bytes()); // OptionFlags
+        // 参数 @p：名字 + status(input) + 0x00 类型（无数据）
+        payload.push(2); // "@p".chars().count()
+        payload.extend_from_slice(&encode_utf16le("@p"));
+        payload.push(0); // status = input
+        payload.push(0x00); // SSType.UNKNOWN
+
+        match parse_rpc(&payload).unwrap() {
+            RpcRequest::Catalog { proc, params } => {
+                assert_eq!(proc, "sp_tables");
+                assert_eq!(params.len(), 1);
+                assert_eq!(params[0].1, RpcParamValue::Null);
+            }
+            other => panic!("expected Catalog, got {:?}", std::mem::discriminant(&other)),
         }
     }
 

@@ -132,7 +132,7 @@ fn project_columns(
     (new_cols, new_rows)
 }
 
-type Row = Vec<Option<String>>;
+pub(crate) type Row = Vec<Option<String>>;
 
 fn gen_schemata(state: &Arc<ServerState>) -> (Vec<EngineColumn>, Vec<Row>) {
     let meta = state.metadata();
@@ -156,7 +156,7 @@ fn gen_schemata(state: &Arc<ServerState>) -> (Vec<EngineColumn>, Vec<Row>) {
     (columns, rows)
 }
 
-fn gen_tables(state: &Arc<ServerState>) -> (Vec<EngineColumn>, Vec<Row>) {
+pub(crate) fn gen_tables(state: &Arc<ServerState>) -> (Vec<EngineColumn>, Vec<Row>) {
     let meta = state.metadata();
     let columns = vec![
         col("TABLE_CATALOG"),
@@ -194,7 +194,7 @@ fn gen_tables(state: &Arc<ServerState>) -> (Vec<EngineColumn>, Vec<Row>) {
     (columns, rows)
 }
 
-fn gen_columns(state: &Arc<ServerState>) -> (Vec<EngineColumn>, Vec<Row>) {
+pub(crate) fn gen_columns(state: &Arc<ServerState>) -> (Vec<EngineColumn>, Vec<Row>) {
     let meta = state.metadata();
     let columns = vec![
         col("TABLE_CATALOG"),
