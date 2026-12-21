@@ -58,8 +58,8 @@ jdbc:sqlserver://127.0.0.1:8066;encrypt=false;databaseName=db1
 - TDS 前端**不支持 TLS/加密**，客户端必须关闭加密：
   sqlcmd 17/13 默认不加密；sqlcmd 18+ 使用 `-N o`（可选加密，服务端不支持时回退明文），
   不要使用 `-N m`/`-C` 强制 TLS；mssql-jdbc 用 `encrypt=false`；
-- 预处理语句走 `sp_executesql` 路径；mssql-jdbc 建议
-  `prepareMethod=executesql`（本项目没有实现 RPC cursor 的长尾路径）；
+- 预处理语句支持 `sp_executesql` 与 `sp_prepexec`/`sp_prepare`/`sp_execute`/`sp_unprepare`
+  服务端预处理 RPC，mssql-jdbc 使用默认 `prepareMethod`（`sp_prepexec`）即可，无需兼容模式；
 - 不要使用 SQL Server 专有的 `SELECT ... FOR XML/JSON`、`TOP n PERCENT/WITH TIES` 等；
   基础的 `TOP n` 会被改写为 `LIMIT n`，PERCENT/WITH TIES 显式报错。
 
@@ -133,7 +133,7 @@ TDS 登录使用 Mycat 用户（本例 `root/123456`），不是 MySQL 后端账
 | 能力 | MySQL 前端 | PostgreSQL 前端 | TDS 前端（本例） |
 |---|---|---|---|
 | 简单查询/DML/DDL | ✓ | ✓ | ✓ |
-| 预处理 | COM_STMT_* | Parse/Bind/Execute | `sp_executesql`（RPC） |
+| 预处理 | COM_STMT_* | Parse/Bind/Execute | `sp_executesql` / `sp_prepexec` 等（RPC） |
 | 事务 | ✓ | ✓ | ✓（SQL batch） |
 | 多语句批 | ✓ | ✓ | ✓ |
 | 结果类型 | 原生 | MySQL 类型→PG OID | 统一 NVARCHAR 文本 |
